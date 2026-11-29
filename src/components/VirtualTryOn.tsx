@@ -17,7 +17,9 @@ import {
   X,
   ArrowRight,
   Eye,
-  Share2
+  Share2,
+  Pencil,
+  Undo2
 } from 'lucide-react';
 import { FabricType } from '../types';
 import { FabricSimulationCanvas } from './3d/FabricSimulationCanvas';
@@ -120,6 +122,33 @@ export const VirtualTryOn: React.FC = () => {
   const [genStep, setGenStep] = useState<string>('Ready');
   const [generatedResultImage, setGeneratedResultImage] = useState<string | null>(null);
   const [isSavedToCloset, setIsSavedToCloset] = useState<boolean>(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Helper to convert any image URI (blob URL, imported asset, image URL) to base64 Data URL
+  const imageUriToBase64 = async (src: string): Promise<string> => {
+    if (src.startsWith('data:image/')) return src;
+
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.src = src;
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || 800;
+        canvas.height = img.naturalHeight || 1066;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0);
+          resolve(canvas.toDataURL('image/jpeg', 0.9));
+        } else {
+          resolve(src);
+        }
+      };
+      img.onerror = () => {
+        resolve(src);
+      };
+    });
+  };
 
   // Fabric Physics States
   const [selectedFabric, setSelectedFabric] = useState<FabricType>('Silk');
@@ -186,11 +215,114 @@ export const VirtualTryOn: React.FC = () => {
     };
   }, [isDraggingSlider]);
 
-  // AI Outfit Generation States
+  // AI Outfit Generation & Editing States
   const [aiOutfitPrompt, setAiOutfitPrompt] = useState<string>('');
+  const [aiGenMode, setAiGenMode] = useState<'create' | 'edit'>('create');
   const [aiImageSize, setAiImageSize] = useState<'1K' | '2K' | '4K'>('1K');
+  const [aiAspectRatio, setAiAspectRatio] = useState<'3:4' | '1:1' | '4:3' | '9:16'>('3:4');
   const [isGeneratingAiOutfit, setIsGeneratingAiOutfit] = useState<boolean>(false);
   const [showAiGenPanel, setShowAiGenPanel] = useState<boolean>(false);
+  const [aiPanelError, setAiPanelError] = useState<string | null>(null);
+  const [previousOutfitHistory, setPreviousOutfitHistory] = useState<{
+    photo: string | null;
+    name: string;
+    garment: GarmentOption;
+  } | null>(null);
+
+  const activeOutfitPreview = userOutfitPhoto || selectedGarment.image;
+  const activeOutfitLabel = userOutfitPhoto ? (userOutfitName || 'Custom Outfit') : selectedGarment.name;
+
+  const openAiPanelWithMode = (mode: 'create' | 'edit') => {
+    setAiPanelError(null);
+    if (showAiGenPanel && aiGenMode === mode) {
+      setShowAiGenPanel(false);
+    } else {
+      setAiGenMode(mode);
+      setShowAiGenPanel(true);
+    }
+  };
+
+  const handleUndoAiEdit = () => {
+    if (!previousOutfitHistory) return;
+    setUserOutfitPhoto(previousOutfitHistory.photo);
+    setUserOutfitName(previousOutfitHistory.name);
+    setSelectedGarment(previousOutfitHistory.garment);
+    setPreviousOutfitHistory(null);
+    setGeneratedResultImage(null);
+    setAiPanelError(null);
+  };
+
+  // Handler for Gemini AI Outfit Generation & Image Editing
+  const handleGenerateAiOutfit = async () => {
+    if (!aiOutfitPrompt.trim()) return;
+    setIsGeneratingAiOutfit(true);
+    setAiPanelError(null);
+    setErrorMessage(null);
+
+    try {
+      let encodedSource: string | undefined;
+      if (aiGenMode === 'edit') {
+        const targetSrc = userOutfitPhoto || selectedGarment.image;
+        if (!targetSrc) {
+          setAiPanelError('Please upload or select an outfit image to edit.');
+          setIsGeneratingAiOutfit(false);
+          return;
+        }
+        encodedSource = await imageUriToBase64(targetSrc);
+      }
+
+      const response = await fetch('/api/ai/generate-outfit-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: aiOutfitPrompt.trim(),
+          sourceImageBase64: encodedSource,
+          mode: aiGenMode,
+          imageSize: aiImageSize,
+          aspectRatio: aiAspectRatio,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok || !data?.imageUrl) {
+        setAiPanelError(
+          data?.error || 'Unable to process AI outfit image right now. Please try again.'
+        );
+        return;
+      }
+
+      setPreviousOutfitHistory({
+        photo: userOutfitPhoto,
+        name: userOutfitName,
+        garment: selectedGarment,
+      });
+
+      const labelPrefix = aiGenMode === 'edit' ? 'Edited' : 'AI';
+      const formattedName = `${labelPrefix}: ${aiOutfitPrompt.trim().slice(0, 24)}${aiOutfitPrompt.trim().length > 24 ? '...' : ''}`;
+      setUserOutfitPhoto(data.imageUrl);
+      setUserOutfitName(formattedName);
+
+      const customGarment: GarmentOption = {
+        id: `ai_${aiGenMode}_${Date.now()}`,
+        name: `${labelPrefix} Outfit (${aiImageSize})`,
+        category: aiGenMode === 'edit' ? 'AI Edited Garment' : 'AI Generative Fashion',
+        material: 'Gemini Nano Banana 2.1 Synthesis',
+        image: data.imageUrl,
+        tryOnResultImage: data.imageUrl,
+        price: 0,
+        color: '#EC407A',
+        isCustomUpload: true,
+      };
+      setSelectedGarment(customGarment);
+      setGeneratedResultImage(null);
+    } catch (err: any) {
+      console.error('AI Outfit Generation/Edit Error:', err);
+      setAiPanelError(err?.message || 'Network error while running AI image generation/editing.');
+    } finally {
+      setIsGeneratingAiOutfit(false);
+    }
+  };
 
   // AI Fit Analysis State
   const [fitAnalysis, setFitAnalysis] = useState<{
@@ -202,48 +334,6 @@ export const VirtualTryOn: React.FC = () => {
     colorContrastRating: string;
   } | null>(null);
   const [isAnalyzingFit, setIsAnalyzingFit] = useState<boolean>(false);
-
-  // Handler for Gemini AI Outfit Generation
-  const handleGenerateAiOutfit = async () => {
-    if (!aiOutfitPrompt.trim()) return;
-    setIsGeneratingAiOutfit(true);
-
-    try {
-      const response = await fetch('/api/ai/generate-outfit-image', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt: aiOutfitPrompt,
-          sourceImageBase64: userOutfitPhoto,
-          imageSize: aiImageSize,
-          aspectRatio: '3:4',
-        }),
-      });
-
-      const data = await response.json();
-      if (data && data.imageUrl) {
-        setUserOutfitPhoto(data.imageUrl);
-        setUserOutfitName(`AI: ${aiOutfitPrompt.slice(0, 24)}...`);
-        const customGarment: GarmentOption = {
-          id: `ai_gen_${Date.now()}`,
-          name: `Gemini AI Outfit (${aiImageSize})`,
-          category: 'AI Generative Fashion',
-          material: 'Synthetic AI Fabric',
-          image: data.imageUrl,
-          tryOnResultImage: data.imageUrl,
-          price: 0,
-          color: '#EC407A',
-          isCustomUpload: true,
-        };
-        setSelectedGarment(customGarment);
-        setGeneratedResultImage(null);
-      }
-    } catch (err) {
-      console.error('AI Outfit Generation Error:', err);
-    } finally {
-      setIsGeneratingAiOutfit(false);
-    }
-  };
 
   // Handler for AI Virtual Fit & Tailoring Diagnostic
   const handleRunFitAnalysis = async () => {
@@ -285,9 +375,19 @@ export const VirtualTryOn: React.FC = () => {
   const handleBodyUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      const url = URL.createObjectURL(file);
-      setUserBodyPhoto(url);
-      setGeneratedResultImage(null);
+      if (file.size > 25 * 1024 * 1024) {
+        setErrorMessage('Uploaded person photo is too large (max 25MB). Please choose a smaller photo.');
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        if (event.target?.result) {
+          setUserBodyPhoto(event.target.result as string);
+          setGeneratedResultImage(null);
+          setErrorMessage(null);
+        }
+      };
+      reader.readAsDataURL(file);
     }
   };
 
@@ -295,28 +395,40 @@ export const VirtualTryOn: React.FC = () => {
   const handleOutfitUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      const url = URL.createObjectURL(file);
-      setUserOutfitPhoto(url);
-      setUserOutfitName(file.name.replace(/\.[^/.]+$/, ''));
-      
-      // Create a custom garment object
-      const customGarment: GarmentOption = {
-        id: `custom_${Date.now()}`,
-        name: file.name.replace(/\.[^/.]+$/, '').toUpperCase() || 'Custom Uploaded Outfit',
-        category: 'Custom Upload',
-        material: 'User Specified Apparel',
-        image: url,
-        tryOnResultImage: url,
-        price: 0,
-        color: '#A855F7',
-        isCustomUpload: true,
+      if (file.size > 25 * 1024 * 1024) {
+        setErrorMessage('Uploaded clothing photo is too large (max 25MB). Please choose a smaller photo.');
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        if (event.target?.result) {
+          const dataUrl = event.target.result as string;
+          setUserOutfitPhoto(dataUrl);
+          const name = file.name.replace(/\.[^/.]+$/, '').toUpperCase() || 'Custom Uploaded Outfit';
+          setUserOutfitName(name);
+
+          // Create a custom garment object
+          const customGarment: GarmentOption = {
+            id: `custom_${Date.now()}`,
+            name,
+            category: 'Custom Upload',
+            material: 'User Specified Apparel',
+            image: dataUrl,
+            tryOnResultImage: dataUrl,
+            price: 0,
+            color: '#A855F7',
+            isCustomUpload: true,
+          };
+          setSelectedGarment(customGarment);
+          setGeneratedResultImage(null);
+          setErrorMessage(null);
+        }
       };
-      setSelectedGarment(customGarment);
-      setGeneratedResultImage(null);
+      reader.readAsDataURL(file);
     }
   };
 
-  // Synthesize custom try-on composite on canvas
+  // Synthesize custom try-on composite on canvas as realistic fallback
   const synthesizeTryOnImage = (bodyImgUrl: string, outfitImgUrl: string): Promise<string> => {
     return new Promise((resolve) => {
       const canvas = document.createElement('canvas');
@@ -382,36 +494,70 @@ export const VirtualTryOn: React.FC = () => {
   };
 
   const handleRunAiTryOn = async () => {
+    setErrorMessage(null);
     setIsGenerating(true);
 
     const bodySrc = userBodyPhoto || selectedModel.image;
     const outfitSrc = userOutfitPhoto || selectedGarment.image;
 
-    setGenStep('1/4 Analyzing Body Keypoints & Pose Mesh...');
-    await new Promise((r) => setTimeout(r, 700));
-
-    setGenStep('2/4 Extracting Outfit Contour & Fabric Texture...');
-    await new Promise((r) => setTimeout(r, 700));
-
-    setGenStep('3/4 Warping Garment to User Silhouette...');
-    await new Promise((r) => setTimeout(r, 700));
-
-    setGenStep('4/4 Blending Ambient Ray Tracing & Shadows...');
-
-    let finalResultUrl = selectedGarment.tryOnResultImage;
-
-    // If user provided custom body or custom outfit, generate synthesized composite!
-    if (userBodyPhoto || userOutfitPhoto) {
-      try {
-        finalResultUrl = await synthesizeTryOnImage(bodySrc, outfitSrc);
-      } catch (err) {
-        finalResultUrl = outfitSrc;
-      }
+    if (!bodySrc || !outfitSrc) {
+      setErrorMessage('Please provide both a Person Photo and an Outfit Photo.');
+      setIsGenerating(false);
+      return;
     }
 
-    setGeneratedResultImage(finalResultUrl);
-    setIsGenerating(false);
-    setSliderPos(50);
+    try {
+      setGenStep('1/4 Encoding Uploaded Person & Outfit Photos...');
+      const [bodyBase64, outfitBase64] = await Promise.all([
+        imageUriToBase64(bodySrc),
+        imageUriToBase64(outfitSrc)
+      ]);
+
+      setGenStep('2/4 Gemini AI Extracting Pose, Face & Clothing Texture...');
+
+      const response = await fetch('/api/ai/virtual-tryon', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          personImageBase64: bodyBase64,
+          clothingImageBase64: outfitBase64,
+          garmentType: selectedGarment.name || userOutfitName || 'Clothing Item',
+          instructions: `Fit size ${fitSize}, drape style ${fitStyle}`
+        })
+      });
+
+      setGenStep('3/4 Gemini Multimodal AI Draping Garment onto Person Geometry...');
+
+      const data = await response.json();
+
+      if (response.ok && data.resultImage) {
+        setGenStep('4/4 Finalizing High-Resolution Photorealistic Image...');
+        setGeneratedResultImage(data.resultImage);
+        setSliderPos(50);
+        handleRunFitAnalysis();
+      } else {
+        console.warn('Backend Virtual Try-On notice:', data.notice || data.error);
+        setGenStep('4/4 Generating High-Precision Composite Preview...');
+        const fallbackResult = await synthesizeTryOnImage(bodySrc, outfitSrc);
+        setGeneratedResultImage(fallbackResult);
+        setSliderPos(50);
+        if (data.notice || data.error) {
+          setErrorMessage(data.notice || `AI Engine Notice: ${data.error}`);
+        }
+      }
+    } catch (err: any) {
+      console.error('Virtual Try-On error:', err);
+      try {
+        setGenStep('Generating Composite Try-On Preview...');
+        const fallbackResult = await synthesizeTryOnImage(bodySrc, outfitSrc);
+        setGeneratedResultImage(fallbackResult);
+        setSliderPos(50);
+      } catch {
+        setErrorMessage('Failed to generate try-on result. Please try again with valid image files.');
+      }
+    } finally {
+      setIsGenerating(false);
+    }
   };
 
   const currentBeforeImage = userBodyPhoto || selectedModel.image;
@@ -468,6 +614,22 @@ export const VirtualTryOn: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Error / AI Engine Notice Banner */}
+      {errorMessage && (
+        <div className="max-w-3xl mx-auto p-4 rounded-2xl bg-purple-950/80 border border-purple-500/40 text-purple-200 text-xs font-mono flex items-center justify-between gap-3 shadow-xl">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-pink-400 shrink-0" />
+            <span>{errorMessage}</span>
+          </div>
+          <button
+            onClick={() => setErrorMessage(null)}
+            className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-white shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* MODE 1: AI VIRTUAL TRY-ON STUDIO */}
       {activeTab === 'studio' && (
@@ -563,33 +725,83 @@ export const VirtualTryOn: React.FC = () => {
 
             {/* STEP 2: Custom Outfit Photo Upload / Curated Catalog */}
             <div className="backdrop-blur-xl bg-white/80 dark:bg-slate-900/80 border border-purple-500/20 rounded-3xl p-6 shadow-xl space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-base font-bold font-serif text-slate-900 dark:text-white flex items-center gap-2">
                   <Shirt className="w-4 h-4 text-pink-500" />
                   <span>2. Outfit / Dress Selection & AI Creator</span>
                 </h3>
-                <button
-                  onClick={() => setShowAiGenPanel(!showAiGenPanel)}
-                  className="text-[10px] font-mono text-pink-400 bg-pink-950/40 px-2.5 py-1 rounded-full border border-pink-500/30 hover:border-pink-400 flex items-center gap-1 transition-all"
-                >
-                  <Sparkles className="w-3 h-3 text-pink-300" />
-                  <span>{showAiGenPanel ? 'Hide AI Prompt' : 'Create with Gemini AI'}</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openAiPanelWithMode('edit')}
+                    className={`text-[10px] font-mono px-2.5 py-1 rounded-full border flex items-center gap-1 transition-all ${
+                      showAiGenPanel && aiGenMode === 'edit'
+                        ? 'bg-purple-600 text-white border-purple-400 shadow-md'
+                        : 'text-purple-300 bg-purple-950/50 border-purple-500/30 hover:border-purple-400'
+                    }`}
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Edit Image</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openAiPanelWithMode('create')}
+                    className={`text-[10px] font-mono px-2.5 py-1 rounded-full border flex items-center gap-1 transition-all ${
+                      showAiGenPanel && aiGenMode === 'create'
+                        ? 'bg-pink-600 text-white border-pink-400 shadow-md'
+                        : 'text-pink-400 bg-pink-950/40 border-pink-500/30 hover:border-pink-400'
+                    }`}
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>Create with AI</span>
+                  </button>
+                </div>
               </div>
 
-              {/* Gemini AI Image Generator Affordance Panel */}
+              {/* Gemini Nano Banana 2.1 Create & Edit Image Studio Panel */}
               {showAiGenPanel && (
-                <div className="p-4 rounded-2xl bg-gradient-to-br from-purple-950/60 to-pink-950/60 border border-pink-500/40 space-y-3">
-                  <div className="flex items-center justify-between text-xs font-bold text-pink-200">
-                    <span className="flex items-center gap-1.5">
-                      <Wand2 className="w-3.5 h-3.5 text-pink-400" />
-                      Gemini 3.1 Flash Fashion Image Generator
-                    </span>
-                    {/* Resolution / Image Size Affordance: 1K, 2K, 4K */}
+                <div className="p-4 rounded-2xl bg-gradient-to-br from-purple-950/70 to-pink-950/70 border border-pink-500/40 space-y-3">
+                  {/* Mode Switcher: Create vs Edit */}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1 bg-black/40 p-1 rounded-xl border border-purple-500/30">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAiGenMode('create');
+                          setAiPanelError(null);
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold flex items-center gap-1 transition-all ${
+                          aiGenMode === 'create'
+                            ? 'bg-pink-600 text-white shadow-md'
+                            : 'text-purple-300 hover:text-white'
+                        }`}
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>Create</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAiGenMode('edit');
+                          setAiPanelError(null);
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold flex items-center gap-1 transition-all ${
+                          aiGenMode === 'edit'
+                            ? 'bg-purple-600 text-white shadow-md'
+                            : 'text-purple-300 hover:text-white'
+                        }`}
+                      >
+                        <Pencil className="w-3 h-3" />
+                        <span>Edit Image</span>
+                      </button>
+                    </div>
+
+                    {/* Resolution Pills: 1K, 2K, 4K */}
                     <div className="flex items-center gap-1 bg-black/40 p-1 rounded-lg border border-pink-500/30">
                       {(['1K', '2K', '4K'] as const).map((size) => (
                         <button
                           key={size}
+                          type="button"
                           onClick={() => setAiImageSize(size)}
                           className={`px-2 py-0.5 rounded text-[9px] font-mono font-bold transition-all ${
                             aiImageSize === size
@@ -603,21 +815,136 @@ export const VirtualTryOn: React.FC = () => {
                     </div>
                   </div>
 
+                  <div className="flex items-center justify-between text-[11px] font-bold text-pink-200">
+                    <span className="flex items-center gap-1.5">
+                      <Wand2 className="w-3.5 h-3.5 text-pink-400" />
+                      <span>
+                        {aiGenMode === 'edit'
+                          ? 'Edit Outfit Image (Nano Banana 2.1)'
+                          : 'Create Outfit Image (Nano Banana 2.1)'}
+                      </span>
+                    </span>
+                    <select
+                      value={aiAspectRatio}
+                      onChange={(e) => setAiAspectRatio(e.target.value as '3:4' | '1:1' | '4:3' | '9:16')}
+                      aria-label="Image aspect ratio"
+                      className="px-2 py-0.5 rounded-md bg-black/50 border border-pink-500/30 text-[10px] font-mono text-pink-200 focus:outline-none"
+                    >
+                      <option value="3:4">3:4 Portrait</option>
+                      <option value="1:1">1:1 Square</option>
+                      <option value="4:3">4:3 Editorial</option>
+                      <option value="9:16">9:16 Runway</option>
+                    </select>
+                  </div>
+
+                  {/* Target Image Preview when in Edit Mode */}
+                  {aiGenMode === 'edit' && (
+                    <div className="p-2.5 rounded-xl bg-black/35 border border-purple-500/30 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <img
+                          src={activeOutfitPreview}
+                          alt="Target outfit to edit"
+                          className="w-11 h-11 rounded-lg object-cover border border-purple-400/50 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-[10px] font-mono text-purple-300 uppercase">
+                            Editing Active Outfit
+                          </div>
+                          <div className="text-xs font-semibold text-white truncate">
+                            {activeOutfitLabel}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {previousOutfitHistory && (
+                          <button
+                            type="button"
+                            onClick={handleUndoAiEdit}
+                            className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-purple-500/30 text-[10px] font-mono text-purple-200 flex items-center gap-1"
+                            title="Undo last AI edit"
+                          >
+                            <Undo2 className="w-3 h-3" />
+                            <span>Undo</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => outfitFileInputRef.current?.click()}
+                          className="px-2 py-1 rounded-lg bg-purple-900/60 hover:bg-purple-800/70 border border-purple-400/30 text-[10px] font-mono text-purple-100"
+                        >
+                          Swap
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Quick Edit Chips when in Edit Mode */}
+                  {aiGenMode === 'edit' && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        'Change color to emerald green',
+                        'Add subtle gold embroidery',
+                        'Convert fabric to royal velvet',
+                        'Make sleeves sheer silk organza',
+                      ].map((chip) => (
+                        <button
+                          key={chip}
+                          type="button"
+                          onClick={() => setAiOutfitPrompt(chip)}
+                          className="px-2 py-1 rounded-lg bg-slate-950/80 hover:bg-purple-900/60 border border-purple-500/30 text-[10px] text-purple-200 transition-colors"
+                        >
+                          {chip}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
                   <div className="space-y-2">
                     <input
                       type="text"
-                      placeholder="e.g. Lavender silk wrap gown with metallic organza drape"
+                      placeholder={
+                        aiGenMode === 'edit'
+                          ? 'Describe edit (e.g. Change dress to burgundy velvet with gold trim)'
+                          : 'e.g. Lavender silk wrap gown with metallic organza drape'
+                      }
                       value={aiOutfitPrompt}
                       onChange={(e) => setAiOutfitPrompt(e.target.value)}
                       className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-pink-500/30 text-white text-xs placeholder-purple-300/50 focus:outline-none focus:border-pink-400"
                     />
+
+                    {aiPanelError && (
+                      <div className="p-2.5 rounded-xl bg-red-950/70 border border-red-500/40 text-red-200 text-[11px] font-mono flex items-start justify-between gap-2">
+                        <span>{aiPanelError}</span>
+                        <button
+                          type="button"
+                          onClick={() => setAiPanelError(null)}
+                          className="p-0.5 rounded hover:bg-white/10 text-red-200 shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+
                     <button
+                      type="button"
                       onClick={handleGenerateAiOutfit}
                       disabled={isGeneratingAiOutfit || !aiOutfitPrompt.trim()}
                       className="w-full py-2.5 rounded-xl bg-gradient-to-r from-pink-600 to-purple-600 hover:opacity-90 disabled:opacity-50 text-white text-xs font-semibold shadow-lg shadow-pink-600/30 flex items-center justify-center gap-2 transition-all"
                     >
-                      <Sparkles className={`w-3.5 h-3.5 ${isGeneratingAiOutfit ? 'animate-spin' : ''}`} />
-                      <span>{isGeneratingAiOutfit ? 'Generating Gemini Image Asset...' : `Generate Outfit (${aiImageSize} Resolution)`}</span>
+                      {aiGenMode === 'edit' ? (
+                        <Pencil className={`w-3.5 h-3.5 ${isGeneratingAiOutfit ? 'animate-spin' : ''}`} />
+                      ) : (
+                        <Sparkles className={`w-3.5 h-3.5 ${isGeneratingAiOutfit ? 'animate-spin' : ''}`} />
+                      )}
+                      <span>
+                        {isGeneratingAiOutfit
+                          ? aiGenMode === 'edit'
+                            ? 'Applying Gemini Image Edit...'
+                            : 'Generating Gemini Image Asset...'
+                          : aiGenMode === 'edit'
+                            ? `Apply AI Image Edit (${aiImageSize})`
+                            : `Generate Outfit (${aiImageSize} Resolution)`}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -626,6 +953,7 @@ export const VirtualTryOn: React.FC = () => {
               {/* Outfit Upload Button */}
               <div className="relative">
                 <button
+                  type="button"
                   onClick={() => outfitFileInputRef.current?.click()}
                   className="w-full py-3 px-4 rounded-2xl bg-gradient-to-r from-pink-900/40 to-purple-900/40 border border-pink-500/30 hover:border-pink-400 text-pink-200 text-xs font-medium flex items-center justify-center gap-2.5 transition-all group"
                 >
@@ -643,35 +971,76 @@ export const VirtualTryOn: React.FC = () => {
 
               {/* Active Uploaded Outfit Preview or Catalog Presets */}
               {userOutfitPhoto ? (
-                <div className="p-3 rounded-2xl bg-pink-950/40 border border-pink-500/40 flex items-center justify-between">
-                  <div className="flex items-center gap-3">
+                <div className="p-3 rounded-2xl bg-pink-950/40 border border-pink-500/40 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-3 min-w-0">
                     <img
                       src={userOutfitPhoto}
                       alt="Uploaded Outfit"
-                      className="w-14 h-14 rounded-xl object-cover border border-pink-400 shadow-md"
+                      className="w-14 h-14 rounded-xl object-cover border border-pink-400 shadow-md shrink-0"
                     />
-                    <div>
+                    <div className="min-w-0">
                       <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-pink-400" />
+                        <CheckCircle2 className="w-3.5 h-3.5 text-pink-400 shrink-0" />
                         <span className="truncate max-w-[150px]">{userOutfitName || 'Custom Outfit'}</span>
                       </div>
-                      <div className="text-[10px] text-pink-300/80 font-mono">Uploaded Custom Apparel</div>
+                      <div className="text-[10px] text-pink-300/80 font-mono">Active Custom Apparel</div>
                     </div>
                   </div>
-                  <button
-                    onClick={() => {
-                      setUserOutfitPhoto(null);
-                      setSelectedGarment(PRESET_GARMENTS[0]);
-                    }}
-                    className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-pink-300 text-[10px] font-mono transition-colors"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAiGenMode('edit');
+                        setShowAiGenPanel(true);
+                        setAiPanelError(null);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-purple-600/80 hover:bg-purple-500 text-white text-[10px] font-mono flex items-center gap-1 transition-colors"
+                      title="Edit this outfit image with AI prompt"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      <span>Edit</span>
+                    </button>
+                    {previousOutfitHistory && (
+                      <button
+                        type="button"
+                        onClick={handleUndoAiEdit}
+                        className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-purple-300 text-[10px] font-mono transition-colors"
+                        title="Undo last AI edit"
+                      >
+                        <Undo2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUserOutfitPhoto(null);
+                        setPreviousOutfitHistory(null);
+                        setSelectedGarment(PRESET_GARMENTS[0]);
+                      }}
+                      className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-pink-300 text-[10px] font-mono transition-colors"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-2">
-                  <div className="text-[10px] font-mono text-purple-300 uppercase tracking-wider">
-                    Or Select Curated Garment:
+                  <div className="flex items-center justify-between">
+                    <div className="text-[10px] font-mono text-purple-300 uppercase tracking-wider">
+                      Or Select Curated Garment:
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAiGenMode('edit');
+                        setShowAiGenPanel(true);
+                        setAiPanelError(null);
+                      }}
+                      className="text-[10px] font-mono text-purple-300 hover:text-pink-300 flex items-center gap-1 transition-colors"
+                    >
+                      <Pencil className="w-2.5 h-2.5" />
+                      <span>Edit Selected</span>
+                    </button>
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
                     {PRESET_GARMENTS.map((garment) => {
